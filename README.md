@@ -15,7 +15,7 @@ This repo implements one forward pass of a **single-head causal self-attention**
 
 ## What it is not
 
-- no tokenizer
+- there's no tokenizer
 - no batching
 - no training/backprop
 - no feed-forward network
@@ -41,13 +41,13 @@ meson compile -C build
 - `main.c` — tiny demo with an 8-token toy vocab
 - `meson.build` — build file
 
-## Suggested next steps
+## Next steps
 
+- add a test suite with deterministic fixtures
 - split weights into boxed structs or GBytes-backed blobs
 - add `GParamSpec` properties for dimensions and seed
 - add a tokenizer object
 - add multi-head attention
 - add a feed-forward block and layer norm
 - add GGUF/GGML importers
-- add a test suite with deterministic fixtures
 ```
