@@ -10,4 +10,5 @@ src = files('main.c', 'glibformer.c')
 executable('glibformer-demo',
   src,
   dependencies: [glib_dep, gobj_dep],
+  link_args: ['-lm'],
   install: false)
