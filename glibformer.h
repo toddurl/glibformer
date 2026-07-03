@@ -5,6 +5,35 @@
 
 G_BEGIN_DECLS
 
+/* GBytes-backed immutable matrix type used for all model weights.
+ * This allows:
+ *   - serializable, loadable weight blobs
+ *   - refcounted sharing between model instances
+ *   - mmap-friendly GGUF/GGML import
+ *   - GLib-native ownership semantics
+ */
+
+typedef struct {
+    guint      rows;
+    guint      cols;
+    GBytes    *blob;
+    const gfloat *data;
+} GlibformerMatrix;
+
+GlibformerMatrix *glibformer_matrix_new_from_floats (const gfloat *src,
+                                                     guint         rows,
+                                                     guint         cols);
+
+GlibformerMatrix *glibformer_matrix_new_from_bytes  (GBytes       *blob,
+                                                     guint         rows,
+                                                     guint         cols);
+
+GlibformerMatrix *glibformer_matrix_copy            (const GlibformerMatrix *m);
+void              glibformer_matrix_free            (GlibformerMatrix       *m);
+
+#define GLIBFORMER_TYPE_MATRIX (glibformer_matrix_get_type ())
+GType             glibformer_matrix_get_type        (void);
+
 #define GLIBFORMER_TYPE_MODEL (glibformer_model_get_type())
 G_DECLARE_FINAL_TYPE (GlibformerModel, glibformer_model, GLIBFORMER, MODEL, GObject)
 
