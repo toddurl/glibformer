@@ -239,6 +239,14 @@ glibformer_model_new (guint vocab_size,
     return self;
 }
 
+/* Helper function called from glibformer_model_init_demo */
+static inline gfloat
+next_f(guint *rng)
+{
+    *rng = (*rng) * 1664525u + 1013904223u;
+    return (((*rng) >> 8) & 0xFFFFFFu) / (gfloat) 0xFFFFFFu - 0.5f;
+}
+
 /* Demo initializer: fills tiny random-ish weights and wraps them in matrices.
  * In a real system, this would be replaced by GGUF/GGML importers that
  * construct GlibformerMatrix from file-backed GBytes blobs.
@@ -253,13 +261,7 @@ glibformer_model_init_demo (GlibformerModel *self,
     guint D = self->d_model;
     guint T = self->max_seq_len;
 
-    /* Simple LCG for deterministic demo weights */
-    guint rng = seed ? seed : 1;
-    auto next_f = [&]() {
-        rng = rng * 1664525u + 1013904223u;
-        return ((rng >> 8) & 0xFFFFFFu) / (gfloat) 0xFFFFFFu - 0.5f;
-    };
-
+    /* Allocate raw float buffers */
     gfloat *tok_buf = g_new (gfloat, V * D);
     gfloat *pos_buf = g_new (gfloat, T * D);
     gfloat *wq_buf  = g_new (gfloat, D * D);
@@ -267,18 +269,21 @@ glibformer_model_init_demo (GlibformerModel *self,
     gfloat *wv_buf  = g_new (gfloat, D * D);
     gfloat *wo_buf  = g_new (gfloat, D * D);
 
+    /* Simple LCG for deterministic demo weights */
+    guint rng = seed ? seed : 1;
+
     for (guint i = 0; i < V * D; ++i)
-        tok_buf[i] = next_f ();
+        tok_buf[i] = next_f(&rng);
     for (guint i = 0; i < T * D; ++i)
-        pos_buf[i] = next_f ();
+        pos_buf[i] = next_f(&rng);
     for (guint i = 0; i < D * D; ++i)
-        wq_buf[i] = next_f ();
+        wq_buf[i] = next_f(&rng);
     for (guint i = 0; i < D * D; ++i)
-        wk_buf[i] = next_f ();
+        wk_buf[i] = next_f(&rng);
     for (guint i = 0; i < D * D; ++i)
-        wv_buf[i] = next_f ();
+        wv_buf[i] = next_f(&rng);
     for (guint i = 0; i < D * D; ++i)
-        wo_buf[i] = next_f ();
+        wo_buf[i] = next_f(&rng);
 
     self->tok_embedding = glibformer_matrix_new_from_floats (tok_buf, V, D);
     self->pos_embedding = glibformer_matrix_new_from_floats (pos_buf, T, D);
