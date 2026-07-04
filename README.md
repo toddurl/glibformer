@@ -54,7 +54,7 @@ meson compile -C build
 * `main.c` — tiny demo with an 8-token toy vocab
 * `meson.build` — build file
 
-## Suggested next steps
+## Next steps
 
 * add `GParamSpec` properties for dimensions and seed
 * add a tokenizer object
