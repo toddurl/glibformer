@@ -1,6 +1,89 @@
 #include "glibformer.h"
+
 #include <math.h>
 #include <string.h>
+
+/* Convenience macro for row-major matrices */
+#define MAT(buf, row, col, stride) ((buf)[(row) * (stride) + (col)])
+
+/* --- GBytes-backed matrix boxed type ------------------------------------- */
+
+G_DEFINE_BOXED_TYPE (GlibformerMatrix,
+                     glibformer_matrix,
+                     glibformer_matrix_copy,
+                     glibformer_matrix_free)
+
+/* Create a matrix by copying floats into a new GBytes blob */
+GlibformerMatrix *
+glibformer_matrix_new_from_floats (const gfloat *src,
+                                   guint         rows,
+                                   guint         cols)
+{
+    g_return_val_if_fail (src != NULL, NULL);
+
+    gsize n = (gsize) rows * (gsize) cols;
+    gfloat *buf = g_new (gfloat, n);
+
+    memcpy (buf, src, sizeof (gfloat) * n);
+
+    GBytes *blob = g_bytes_new_take (buf, sizeof (gfloat) * n);
+
+    GlibformerMatrix *m = g_new0 (GlibformerMatrix, 1);
+    m->rows = rows;
+    m->cols = cols;
+    m->blob = blob;
+    m->data = (const gfloat *) g_bytes_get_data (blob, NULL);
+
+    return m;
+}
+
+/* Wrap an existing GBytes blob as a matrix (no copy, refcounted) */
+GlibformerMatrix *
+glibformer_matrix_new_from_bytes (GBytes *blob,
+                                  guint   rows,
+                                  guint   cols)
+{
+    g_return_val_if_fail (blob != NULL, NULL);
+
+    gsize n_bytes = 0;
+    const gfloat *data = g_bytes_get_data (blob, &n_bytes);
+    gsize expected = (gsize) rows * (gsize) cols * sizeof (gfloat);
+
+    g_return_val_if_fail (n_bytes == expected, NULL);
+
+    GlibformerMatrix *m = g_new0 (GlibformerMatrix, 1);
+    m->rows = rows;
+    m->cols = cols;
+    m->blob = g_bytes_ref (blob);
+    m->data = data;
+
+    return m;
+}
+
+/* Boxed-type copy: duplicate the underlying blob */
+GlibformerMatrix *
+glibformer_matrix_copy (const GlibformerMatrix *m)
+{
+    if (!m)
+        return NULL;
+
+    return glibformer_matrix_new_from_bytes (m->blob, m->rows, m->cols);
+}
+
+/* Boxed-type free: unref blob, free wrapper */
+void
+glibformer_matrix_free (GlibformerMatrix *m)
+{
+    if (!m)
+        return;
+
+    if (m->blob)
+        g_bytes_unref (m->blob);
+
+    g_free (m);
+}
+
+/* --- GlibformerModel definition ------------------------------------------ */
 
 struct _GlibformerModel {
     GObject parent_instance;
@@ -9,119 +92,108 @@ struct _GlibformerModel {
     guint d_model;
     guint max_seq_len;
 
-    /* Minimal weights: embedding + position + single-head self-attention + LM head.
-     * Shapes:
-     *   tok_embedding : [vocab_size, d_model]
-     *   pos_embedding : [max_seq_len, d_model]
-     *   w_q / w_k / w_v / w_o : [d_model, d_model]
-     *   lm_head       : [vocab_size, d_model]  (logits = last_state dot lm_head[row])
-     */
-    gfloat *tok_embedding;
-    gfloat *pos_embedding;
-    gfloat *w_q;
-    gfloat *w_k;
-    gfloat *w_v;
-    gfloat *w_o;
-    gfloat *lm_head;
+    /* Stored model weights as GBytes-backed matrices */
+    GlibformerMatrix *tok_embedding; /* [vocab_size x d_model] */
+    GlibformerMatrix *pos_embedding; /* [max_seq_len x d_model] */
+    GlibformerMatrix *w_q;           /* [d_model x d_model] */
+    GlibformerMatrix *w_k;           /* [d_model x d_model] */
+    GlibformerMatrix *w_v;           /* [d_model x d_model] */
+    GlibformerMatrix *w_o;           /* [d_model x d_model] */
 
-    /* Scratch buffers kept on the object so you can inspect them in a debugger. */
-    gfloat *x;       /* [max_seq_len, d_model] input embeddings + positions */
-    gfloat *q;       /* [max_seq_len, d_model] */
-    gfloat *k;       /* [max_seq_len, d_model] */
-    gfloat *v;       /* [max_seq_len, d_model] */
-    gfloat *att;     /* [max_seq_len, max_seq_len] causal attention weights */
-    gfloat *ctx;     /* [max_seq_len, d_model] context vectors after attention */
-    gfloat *last;    /* [d_model] cached final token state */
+    /* Scratch buffers for forward pass */
+    gfloat *x;    /* [max_seq_len x d_model] */
+    gfloat *q;    /* [max_seq_len x d_model] */
+    gfloat *k;    /* [max_seq_len x d_model] */
+    gfloat *v;    /* [max_seq_len x d_model] */
+    gfloat *att;  /* [max_seq_len x max_seq_len] */
+    gfloat *ctx;  /* [max_seq_len x d_model] */
+    gfloat *last; /* [d_model] */
 };
 
-G_DEFINE_FINAL_TYPE (GlibformerModel, glibformer_model, G_TYPE_OBJECT)
+G_DEFINE_TYPE (GlibformerModel, glibformer_model, G_TYPE_OBJECT)
 
-#define MAT(m, row, col, stride) ((m)[(row) * (stride) + (col)])
-#define EPS 1e-6f
-
-static void
-free_and_null (gfloat **p)
-{
-    g_clear_pointer ((gpointer *) p, g_free);
-}
-
-static void
-alloc_or_die (gfloat **p, gsize count)
-{
-    *p = g_new0 (gfloat, count);
-    g_assert (*p != NULL);
-}
-
-static inline gfloat
-rand_sym (GRand *r, gfloat scale)
-{
-    return ((gfloat) g_rand_double_range (r, -1.0, 1.0)) * scale;
-}
-
-static void
-matmul_vec (const gfloat *in,
-            const gfloat *w,
-            gfloat       *out,
-            guint         rows,
-            guint         cols)
-{
-    /* out[j] = sum_i in[i] * w[i, j] ; w is [rows, cols] */
-    for (guint j = 0; j < cols; ++j) {
-        gfloat s = 0.0f;
-        for (guint i = 0; i < rows; ++i)
-            s += in[i] * MAT (w, i, j, cols);
-        out[j] = s;
-    }
-}
+/* --- Utility functions ---------------------------------------------------- */
 
 static gfloat
-dot_f32 (const gfloat *a, const gfloat *b, guint n)
+dot_f32 (const gfloat *a,
+         const gfloat *b,
+         guint         n)
 {
     gfloat s = 0.0f;
+
     for (guint i = 0; i < n; ++i)
         s += a[i] * b[i];
+
     return s;
 }
 
 static void
-softmax_inplace (gfloat *x, guint n)
+softmax_inplace (gfloat *x,
+                 guint   n)
 {
-    gfloat maxv = -G_MAXFLOAT;
-    gfloat sum = 0.0f;
+    gfloat maxv = x[0];
 
-    for (guint i = 0; i < n; ++i)
+    for (guint i = 1; i < n; ++i)
         if (x[i] > maxv)
             maxv = x[i];
+
+    gfloat sum = 0.0f;
 
     for (guint i = 0; i < n; ++i) {
         x[i] = expf (x[i] - maxv);
         sum += x[i];
     }
 
-    sum = MAX (sum, EPS);
-    for (guint i = 0; i < n; ++i)
-        x[i] /= sum;
+    if (sum > 0.0f) {
+        for (guint i = 0; i < n; ++i)
+            x[i] /= sum;
+    }
 }
+
+/* Matrix-vector multiply using GlibformerMatrix weights */
+static void
+matmul_vec (const gfloat       *x,
+            const GlibformerMatrix *W,
+            gfloat             *out)
+{
+    g_return_if_fail (W != NULL);
+    g_return_if_fail (W->data != NULL);
+
+    guint rows = W->rows;
+    guint cols = W->cols;
+    const gfloat *w = W->data;
+
+    for (guint i = 0; i < rows; ++i) {
+        gfloat s = 0.0f;
+        for (guint j = 0; j < cols; ++j)
+            s += w[i * cols + j] * x[j];
+        out[i] = s;
+    }
+}
+
+/* --- GObject boilerplate -------------------------------------------------- */
 
 static void
 glibformer_model_dispose (GObject *object)
 {
     GlibformerModel *self = GLIBFORMER_MODEL (object);
 
-    free_and_null (&self->tok_embedding);
-    free_and_null (&self->pos_embedding);
-    free_and_null (&self->w_q);
-    free_and_null (&self->w_k);
-    free_and_null (&self->w_v);
-    free_and_null (&self->w_o);
-    free_and_null (&self->lm_head);
-    free_and_null (&self->x);
-    free_and_null (&self->q);
-    free_and_null (&self->k);
-    free_and_null (&self->v);
-    free_and_null (&self->att);
-    free_and_null (&self->ctx);
-    free_and_null (&self->last);
+    /* Free weight matrices */
+    glibformer_matrix_free (self->tok_embedding);
+    glibformer_matrix_free (self->pos_embedding);
+    glibformer_matrix_free (self->w_q);
+    glibformer_matrix_free (self->w_k);
+    glibformer_matrix_free (self->w_v);
+    glibformer_matrix_free (self->w_o);
+
+    /* Free scratch buffers */
+    g_clear_pointer (&self->x,   g_free);
+    g_clear_pointer (&self->q,   g_free);
+    g_clear_pointer (&self->k,   g_free);
+    g_clear_pointer (&self->v,   g_free);
+    g_clear_pointer (&self->att, g_free);
+    g_clear_pointer (&self->ctx, g_free);
+    g_clear_pointer (&self->last,g_free);
 
     G_OBJECT_CLASS (glibformer_model_parent_class)->dispose (object);
 }
@@ -130,80 +202,100 @@ static void
 glibformer_model_class_init (GlibformerModelClass *klass)
 {
     GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
     object_class->dispose = glibformer_model_dispose;
 }
 
 static void
 glibformer_model_init (GlibformerModel *self)
 {
+    /* Nothing here; all initialization happens in glibformer_model_new() and
+     * glibformer_model_init_demo().
+     */
 }
+
+/* --- Public API ----------------------------------------------------------- */
 
 GlibformerModel *
 glibformer_model_new (guint vocab_size,
                       guint d_model,
                       guint max_seq_len)
 {
-    GlibformerModel *self;
+    GlibformerModel *self = g_object_new (GLIBFORMER_TYPE_MODEL, NULL);
 
-    g_return_val_if_fail (vocab_size > 1, NULL);
-    g_return_val_if_fail (d_model > 1, NULL);
-    g_return_val_if_fail (max_seq_len > 0, NULL);
-
-    self = g_object_new (GLIBFORMER_TYPE_MODEL, NULL);
     self->vocab_size = vocab_size;
-    self->d_model = d_model;
-    self->max_seq_len = max_seq_len;
+    self->d_model    = d_model;
+    self->max_seq_len= max_seq_len;
 
-    alloc_or_die (&self->tok_embedding, (gsize) vocab_size * d_model);
-    alloc_or_die (&self->pos_embedding, (gsize) max_seq_len * d_model);
-    alloc_or_die (&self->w_q,           (gsize) d_model * d_model);
-    alloc_or_die (&self->w_k,           (gsize) d_model * d_model);
-    alloc_or_die (&self->w_v,           (gsize) d_model * d_model);
-    alloc_or_die (&self->w_o,           (gsize) d_model * d_model);
-    alloc_or_die (&self->lm_head,       (gsize) vocab_size * d_model);
-
-    alloc_or_die (&self->x,             (gsize) max_seq_len * d_model);
-    alloc_or_die (&self->q,             (gsize) max_seq_len * d_model);
-    alloc_or_die (&self->k,             (gsize) max_seq_len * d_model);
-    alloc_or_die (&self->v,             (gsize) max_seq_len * d_model);
-    alloc_or_die (&self->att,           (gsize) max_seq_len * max_seq_len);
-    alloc_or_die (&self->ctx,           (gsize) max_seq_len * d_model);
-    alloc_or_die (&self->last,          d_model);
+    /* Allocate scratch buffers */
+    self->x    = g_new0 (gfloat, max_seq_len * d_model);
+    self->q    = g_new0 (gfloat, max_seq_len * d_model);
+    self->k    = g_new0 (gfloat, max_seq_len * d_model);
+    self->v    = g_new0 (gfloat, max_seq_len * d_model);
+    self->att  = g_new0 (gfloat, max_seq_len * max_seq_len);
+    self->ctx  = g_new0 (gfloat, max_seq_len * d_model);
+    self->last = g_new0 (gfloat, d_model);
 
     return self;
 }
 
+/* Demo initializer: fills tiny random-ish weights and wraps them in matrices.
+ * In a real system, this would be replaced by GGUF/GGML importers that
+ * construct GlibformerMatrix from file-backed GBytes blobs.
+ */
 void
 glibformer_model_init_demo (GlibformerModel *self,
                             guint            seed)
 {
-    GRand *r;
-    gfloat scale;
-
     g_return_if_fail (GLIBFORMER_IS_MODEL (self));
 
-    r = g_rand_new_with_seed (seed);
-    scale = 0.10f;
+    guint V = self->vocab_size;
+    guint D = self->d_model;
+    guint T = self->max_seq_len;
 
-    for (guint i = 0; i < self->vocab_size * self->d_model; ++i)
-        self->tok_embedding[i] = rand_sym (r, scale);
+    /* Simple LCG for deterministic demo weights */
+    guint rng = seed ? seed : 1;
+    auto next_f = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return ((rng >> 8) & 0xFFFFFFu) / (gfloat) 0xFFFFFFu - 0.5f;
+    };
 
-    for (guint i = 0; i < self->max_seq_len * self->d_model; ++i)
-        self->pos_embedding[i] = rand_sym (r, scale);
+    gfloat *tok_buf = g_new (gfloat, V * D);
+    gfloat *pos_buf = g_new (gfloat, T * D);
+    gfloat *wq_buf  = g_new (gfloat, D * D);
+    gfloat *wk_buf  = g_new (gfloat, D * D);
+    gfloat *wv_buf  = g_new (gfloat, D * D);
+    gfloat *wo_buf  = g_new (gfloat, D * D);
 
-    for (guint i = 0; i < self->d_model * self->d_model; ++i) {
-        self->w_q[i] = rand_sym (r, scale);
-        self->w_k[i] = rand_sym (r, scale);
-        self->w_v[i] = rand_sym (r, scale);
-        self->w_o[i] = rand_sym (r, scale);
-    }
+    for (guint i = 0; i < V * D; ++i)
+        tok_buf[i] = next_f ();
+    for (guint i = 0; i < T * D; ++i)
+        pos_buf[i] = next_f ();
+    for (guint i = 0; i < D * D; ++i)
+        wq_buf[i] = next_f ();
+    for (guint i = 0; i < D * D; ++i)
+        wk_buf[i] = next_f ();
+    for (guint i = 0; i < D * D; ++i)
+        wv_buf[i] = next_f ();
+    for (guint i = 0; i < D * D; ++i)
+        wo_buf[i] = next_f ();
 
-    for (guint i = 0; i < self->vocab_size * self->d_model; ++i)
-        self->lm_head[i] = rand_sym (r, scale);
+    self->tok_embedding = glibformer_matrix_new_from_floats (tok_buf, V, D);
+    self->pos_embedding = glibformer_matrix_new_from_floats (pos_buf, T, D);
+    self->w_q           = glibformer_matrix_new_from_floats (wq_buf, D, D);
+    self->w_k           = glibformer_matrix_new_from_floats (wk_buf, D, D);
+    self->w_v           = glibformer_matrix_new_from_floats (wv_buf, D, D);
+    self->w_o           = glibformer_matrix_new_from_floats (wo_buf, D, D);
 
-    g_rand_free (r);
+    g_free (tok_buf);
+    g_free (pos_buf);
+    g_free (wq_buf);
+    g_free (wk_buf);
+    g_free (wv_buf);
+    g_free (wo_buf);
 }
 
+/* Forward pass: single-head causal self-attention with GBytes-backed weights. */
 void
 glibformer_model_forward (GlibformerModel *self,
                           const guint      *tokens,
@@ -231,23 +323,26 @@ glibformer_model_forward (GlibformerModel *self,
     memset (self->ctx, 0, sizeof (gfloat) * self->max_seq_len * D);
     memset (self->last,0, sizeof (gfloat) * D);
 
+    const gfloat *tok_data = self->tok_embedding->data;
+    const gfloat *pos_data = self->pos_embedding->data;
+
     /* 1) Lookup token embeddings + positional embeddings */
     for (guint t = 0; t < T; ++t) {
         guint tok = tokens[t];
         g_return_if_fail (tok < self->vocab_size);
 
         for (guint d = 0; d < D; ++d) {
-            gfloat tokv = MAT (self->tok_embedding, tok, d, D);
-            gfloat posv = MAT (self->pos_embedding, t, d, D);
+            gfloat tokv = MAT (tok_data, tok, d, D);
+            gfloat posv = MAT (pos_data, t,   d, D);
             MAT (self->x, t, d, D) = tokv + posv;
         }
     }
 
     /* 2) Project x -> Q, K, V */
     for (guint t = 0; t < T; ++t) {
-        matmul_vec (&self->x[t * D], self->w_q, &self->q[t * D], D, D);
-        matmul_vec (&self->x[t * D], self->w_k, &self->k[t * D], D, D);
-        matmul_vec (&self->x[t * D], self->w_v, &self->v[t * D], D, D);
+        matmul_vec (&self->x[t * D], self->w_q, &self->q[t * D]);
+        matmul_vec (&self->x[t * D], self->w_k, &self->k[t * D]);
+        matmul_vec (&self->x[t * D], self->w_v, &self->v[t * D]);
     }
 
     /* 3) Causal self-attention: each position attends only to <= current position */
@@ -271,30 +366,21 @@ glibformer_model_forward (GlibformerModel *self,
         }
     }
 
-    /* 4) Output projection + residual */
-    {
-        g_autofree gfloat *tmp = g_new0 (gfloat, D);
-        for (guint t = 0; t < T; ++t) {
-            matmul_vec (&self->ctx[t * D], self->w_o, tmp, D, D);
-            for (guint d = 0; d < D; ++d)
-                MAT (self->ctx, t, d, D) = MAT (self->x, t, d, D) + tmp[d];
-        }
-    }
-
-    /* 5) Cache final token state */
+    /* 4) Take last token's context as hidden state */
     memcpy (self->last, &self->ctx[(T - 1) * D], sizeof (gfloat) * D);
 
-    /* 6) LM head: logits[v] = dot(last_state, lm_head[v]) */
-    for (guint v = 0; v < self->vocab_size; ++v)
-        out_logits[v] = dot_f32 (self->last, &self->lm_head[v * D], D);
+    /* 5) Project hidden state to logits via Wo */
+    matmul_vec (self->last, self->w_o, out_logits);
 }
 
+/* Simple dump of last hidden state for debugging */
 void
 glibformer_model_dump_last (GlibformerModel *self,
-                             gfloat          *out_state_out)
+                            gfloat           *out_state_out)
 {
     g_return_if_fail (GLIBFORMER_IS_MODEL (self));
     g_return_if_fail (out_state_out != NULL);
+
     memcpy (out_state_out, self->last, sizeof (gfloat) * self->d_model);
 }
 
